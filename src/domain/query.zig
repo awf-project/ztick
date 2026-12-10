@@ -24,6 +24,11 @@ pub const Response = struct {
     body: ?[]const u8 = null,
     error_code: ?ResponseError = null,
     error_message: ?[]const u8 = null,
+
+    pub fn deinit(self: Response, allocator: std.mem.Allocator) void {
+        if (self.body) |body| allocator.free(body);
+        if (self.error_message) |message| allocator.free(message);
+    }
 };
 
 test "query request stores client identifier and instruction" {
@@ -103,4 +108,19 @@ test "query response body carries job data for get responses" {
     const resp = Response{ .request = req, .success = true, .body = "planned 1595586600000000000" };
     try std.testing.expect(resp.success);
     try std.testing.expectEqualStrings("planned 1595586600000000000", resp.body.?);
+}
+
+test "response cleanup releases body and error message payloads" {
+    const allocator = std.testing.allocator;
+    const resp = Response{
+        .request = .{
+            .client = 4,
+            .identifier = "req-4",
+            .instruction = .{ .get = .{ .identifier = "job.4" } },
+        },
+        .success = false,
+        .body = try allocator.dupe(u8, "body"),
+        .error_message = try allocator.dupe(u8, "error"),
+    };
+    resp.deinit(allocator);
 }
