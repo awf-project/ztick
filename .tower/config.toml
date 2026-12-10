@@ -1,31 +1,69 @@
-# Tower local project configuration.
-#
-# [extensions] configures native out-of-process sidecars by manifest name.
-# Add names to `disabled` to prevent those sidecars from being spawned.
+# Tower 0.1.8. Keep all installed sidecars discoverable. Zig navigation uses ZLS.
 [extensions]
 disabled = []
-#
-# [formatter.tools.<id>] entries are commands run by the host format queue when
-# a file changes. mode = "filter" (default, stdin->stdout) or "inplace".
-# Uninstalled tools are skipped, so you can safely keep entries you do not use.
 
-[formatter.tools.rustfmt]
-argv = ["rustfmt", "--edition", "2021"]
-extensions = ["rs"]
+[daemon]
+idle_timeout_secs = 300
 
-[formatter.tools.gofmt]
-argv = ["gofmt"]
-extensions = ["go"]
+[semantic_context]
+enabled = true
 
+[semantic_context.embedding]
+provider = "openai_compatible"
+base_url = "http://127.0.0.1:50000/v1"
+model = "nomic-embed-text"
+allow_remote = false
+
+# Surface storage failures when a durable project memory cannot be opened.
+[agent_memory.storage]
+startup_policy = "fail"
+
+[lsp]
+idle_timeout_secs = 300
+
+# Use ZLS from PATH, matched to the Zig release pinned in CI.
+[lsp.zig]
+command = "zls"
+extensions = ["zig", "zon"]
+
+[lsp.c]
+command = "clangd"
+extensions = ["c", "h"]
+
+# Match the files handled by make fmt. Stdin needs an explicit ZON parser.
 [formatter.tools.zigfmt]
 argv = ["zig", "fmt", "--stdin"]
 extensions = ["zig"]
 
-[formatter.tools.prettier]
-argv = ["prettier", "--stdin-filepath", "{path}"]
-extensions = ["ts", "tsx", "js", "jsx"]
+[formatter.tools.zonfmt]
+argv = ["zig", "fmt", "--stdin", "--zon"]
+extensions = ["zon"]
 
-[formatter.tools.php-cs-fixer]
-mode = "inplace"
-argv = ["php-cs-fixer", "fix", "{path}"]
-extensions = ["php"]
+# Source checks only. make test also compiles Zig and the Trealla C backend.
+[lint.zig]
+command = "zig"
+args = ["ast-check", "--color", "off"]
+extensions = ["zig", "zon"]
+format = "generic-regex"
+target = "append"
+regex = '^(?<file>.+):(?<line>\d+):(?<col>\d+): (?<severity>error|warning|note): (?<message>.+)$'
+source = "zig ast-check"
+
+# ShellCheck uses each script's shebang (POSIX installer, Bash functional tests).
+[lint.shell]
+command = "shellcheck"
+args = ["--format=gcc"]
+extensions = ["sh"]
+format = "generic-regex"
+target = "append"
+regex = '^(?<file>.+):(?<line>\d+):(?<col>\d+): (?<severity>error|warning|note): (?<message>.+) \[(?<code>SC\d+)\]$'
+source = "ShellCheck"
+
+# Zig and the linked C engine share the same debug executable and session.
+[debug.zig]
+command = "gdb"
+args = ["-nx", "-q", "-i=dap"]
+adapter_type = "gdb"
+idle_ttl_secs = 300
+extensions = ["zig", "c", "h"]
+launch = { program = "zig-out/bin/zpm" }
