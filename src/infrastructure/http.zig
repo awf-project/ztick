@@ -262,7 +262,7 @@ pub const HttpServer = struct {
             self.allocator.free(owned_id);
             return;
         };
-        _ = response;
+        defer response.deinit(self.allocator);
 
         const resp_body = json.serialize_job(self.allocator, id, "planned", input.execution) catch return;
         defer self.allocator.free(resp_body);
@@ -275,6 +275,7 @@ pub const HttpServer = struct {
             self.allocator.free(owned_id);
             return;
         };
+        defer response.deinit(self.allocator);
         self.allocator.free(owned_id);
 
         if (!response.success) {
@@ -283,7 +284,6 @@ pub const HttpServer = struct {
         }
 
         if (response.body) |resp_body| {
-            defer self.allocator.free(resp_body);
             var parts = std.mem.splitScalar(u8, resp_body, ' ');
             const status = parts.next() orelse "unknown";
             const exec_str = parts.next() orelse "0";
@@ -302,6 +302,7 @@ pub const HttpServer = struct {
             self.allocator.free(owned_id);
             return;
         };
+        defer response.deinit(self.allocator);
         self.allocator.free(owned_id);
 
         if (response.success) {
@@ -317,10 +318,10 @@ pub const HttpServer = struct {
             self.allocator.free(owned_prefix);
             return;
         };
+        defer response.deinit(self.allocator);
         self.allocator.free(owned_prefix);
 
         if (response.body) |resp_body| {
-            defer self.allocator.free(resp_body);
             var jobs: std.ArrayListUnmanaged(json.JobEntry) = .empty;
             defer jobs.deinit(self.allocator);
 
@@ -400,10 +401,10 @@ pub const HttpServer = struct {
             free_rule_input(self.allocator, input);
             return;
         };
-        _ = response;
+        defer response.deinit(self.allocator);
 
         if (is_awf) {
-            // args layout: [workflow, "--input", val, "--input", val, ...]
+            // args layout repeats ["--input", value] after the workflow.
             // args[0] (workflow) and even indices > 0 (values) consumed by runner
             // odd indices ("--input" flags) must be freed
             var i: usize = 1;
@@ -427,6 +428,7 @@ pub const HttpServer = struct {
             self.allocator.free(owned_id);
             return;
         };
+        defer response.deinit(self.allocator);
         self.allocator.free(owned_id);
 
         if (response.success) {
@@ -438,9 +440,9 @@ pub const HttpServer = struct {
 
     fn handle_list_rules(self: *HttpServer, request: *http.Server.Request, prefix: []const u8) void {
         const response = self.send_query(.{ .list_rules = .{} }) orelse return;
+        defer response.deinit(self.allocator);
 
         if (response.body) |resp_body| {
-            defer self.allocator.free(resp_body);
             var rules: std.ArrayListUnmanaged(json.RuleEntry) = .empty;
             defer rules.deinit(self.allocator);
 
@@ -792,4 +794,106 @@ test "http server tracks active connections across worker lifecycle" {
     http_connection_worker(&server.active_connections, &server, std.testing.io, read_stream);
 
     try std.testing.expectEqual(@as(usize, 0), server.active_connections.load(.acquire));
+}
+
+const OwnedResponseScheduler = struct {
+    allocator: std.mem.Allocator,
+    request_ch: *Channel(query.Request),
+    router: *ResponseRouter,
+    count: usize,
+
+    fn run(self: OwnedResponseScheduler) void {
+        var handled: usize = 0;
+        while (handled < self.count) : (handled += 1) {
+            const req = self.request_ch.receive() orelse return;
+            const outcome: struct { success: bool, body: []const u8 } = switch (req.instruction) {
+                .get => |args| if (std.mem.eql(u8, args.identifier, "missing"))
+                    .{ .success = false, .body = "failed get body" }
+                else
+                    .{ .success = true, .body = "planned 1" },
+                .query => .{ .success = true, .body = "job.owned planned 1\n" },
+                .remove => |args| if (std.mem.eql(u8, args.identifier, "missing"))
+                    .{ .success = false, .body = "failed delete body" }
+                else
+                    .{ .success = true, .body = "ignored body" },
+                .list_rules => .{ .success = true, .body = "rule.owned deploy.* shell\n" },
+                else => .{ .success = true, .body = "ignored body" },
+            };
+            const body = self.allocator.dupe(u8, outcome.body) catch return;
+            const message = self.allocator.dupe(u8, "owned diagnostic") catch {
+                self.allocator.free(body);
+                return;
+            };
+            self.router.route(.{
+                .request = req,
+                .success = outcome.success,
+                .body = body,
+                .error_message = message,
+            });
+
+            switch (req.instruction) {
+                .set => |args| self.allocator.free(args.identifier),
+                .rule_set => |args| {
+                    self.allocator.free(args.identifier);
+                    self.allocator.free(args.pattern);
+                    self.allocator.free(args.runner.shell.command);
+                },
+                else => {},
+            }
+        }
+    }
+};
+
+fn expect_http_response(response: []const u8, expected_status: []const u8, expected_body: []const u8) !void {
+    const status_end = std.mem.indexOf(u8, response, "\r\n") orelse return error.TestUnexpectedResult;
+    const body_start = (std.mem.indexOf(u8, response, "\r\n\r\n") orelse return error.TestUnexpectedResult) + 4;
+    try std.testing.expectEqualStrings(expected_status, response[0..status_end]);
+    try std.testing.expectEqualStrings(expected_body, response[body_start..]);
+}
+
+test "HTTP consumers release all response payloads and preserve wire responses" {
+    const allocator = std.testing.allocator;
+    var running = std.atomic.Value(bool).init(false);
+    var request_ch = try Channel(query.Request).init(allocator, std.testing.io, 9);
+    defer request_ch.deinit();
+    var response_router = ResponseRouter.init(allocator, std.testing.io);
+    defer response_router.deinit();
+    var server = HttpServer.init(allocator, std.testing.io, "127.0.0.1:0", &running, &request_ch, &response_router, null);
+
+    const scheduler = OwnedResponseScheduler{
+        .allocator = allocator,
+        .request_ch = &request_ch,
+        .router = &response_router,
+        .count = 9,
+    };
+    const scheduler_thread = try std.Thread.spawn(.{}, OwnedResponseScheduler.run, .{scheduler});
+    defer scheduler_thread.join();
+    defer request_ch.close();
+
+    const cases = [_]struct { request: []const u8, status: []const u8, body: []const u8 }{
+        .{ .request = "PUT /jobs/job.owned HTTP/1.1\r\ncontent-type: application/json\r\ncontent-length: 37\r\n\r\n{\"execution\": \"2099-12-31T23:59:59Z\"}", .status = "HTTP/1.1 200 OK", .body = "{\"id\":\"job.owned\",\"status\":\"planned\",\"execution\":4102444799000000000}" },
+        .{ .request = "GET /jobs/job.owned HTTP/1.1\r\nhost: localhost\r\n\r\n", .status = "HTTP/1.1 200 OK", .body = "{\"id\":\"job.owned\",\"status\":\"planned\",\"execution\":1}" },
+        .{ .request = "DELETE /jobs/job.owned HTTP/1.1\r\nhost: localhost\r\n\r\n", .status = "HTTP/1.1 204 No Content", .body = "" },
+        .{ .request = "GET /jobs?prefix=job HTTP/1.1\r\nhost: localhost\r\n\r\n", .status = "HTTP/1.1 200 OK", .body = "[{\"id\":\"job.owned\",\"status\":\"planned\",\"execution\":1}]" },
+        .{ .request = "PUT /rules/rule.owned HTTP/1.1\r\ncontent-type: application/json\r\ncontent-length: 60\r\n\r\n{\"pattern\":\"deploy.*\",\"runner\":\"shell\",\"args\":[\"/bin/true\"]}", .status = "HTTP/1.1 200 OK", .body = "{\"id\":\"rule.owned\",\"pattern\":\"deploy.*\",\"runner\":\"shell\"}" },
+        .{ .request = "GET /rules HTTP/1.1\r\nhost: localhost\r\n\r\n", .status = "HTTP/1.1 200 OK", .body = "[{\"id\":\"rule.owned\",\"pattern\":\"deploy.*\",\"runner\":\"shell\"}]" },
+        .{ .request = "DELETE /rules/rule.owned HTTP/1.1\r\nhost: localhost\r\n\r\n", .status = "HTTP/1.1 204 No Content", .body = "" },
+        .{ .request = "GET /jobs/missing HTTP/1.1\r\nhost: localhost\r\n\r\n", .status = "HTTP/1.1 404 Not Found", .body = "{\"error\":\"not found\"}" },
+        .{ .request = "DELETE /jobs/missing HTTP/1.1\r\nhost: localhost\r\n\r\n", .status = "HTTP/1.1 404 Not Found", .body = "{\"error\":\"not found\"}" },
+    };
+
+    for (cases) |case| {
+        const pair = try make_socket_pair();
+        defer pair.write_stream.close(std.testing.io);
+        const written = std.os.linux.write(pair.write_stream.socket.handle, case.request.ptr, case.request.len);
+        try std.testing.expectEqual(case.request.len, written);
+
+        const dummy_addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 } };
+        const read_stream = std.Io.net.Stream{ .socket = .{ .handle = pair.read_fd, .address = dummy_addr } };
+        server.handle_connection(std.testing.io, read_stream);
+
+        var response_buf: [1024]u8 = undefined;
+        const response_len = try std.posix.read(pair.write_stream.socket.handle, &response_buf);
+        try expect_http_response(response_buf[0..response_len], case.status, case.body);
+    }
 }

@@ -5031,8 +5031,9 @@ test "multiple concurrent HTTP connections all complete before shutdown" {
 }
 
 // Feature: F023
+// Feature: 183
 
-test "F023: GET for non-existent job returns not_found error code" {
+test "GET for non-existent job returns not_found error code" {
     const allocator = std.testing.allocator;
 
     var server = try TestServer.start(
@@ -5055,7 +5056,7 @@ test "F023: GET for non-existent job returns not_found error code" {
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "r1 ERROR not_found") != null);
 }
 
-test "F023: REMOVE for non-existent job returns not_found error code" {
+test "REMOVE for non-existent job returns not_found error code" {
     const allocator = std.testing.allocator;
 
     var server = try TestServer.start(
@@ -5078,7 +5079,7 @@ test "F023: REMOVE for non-existent job returns not_found error code" {
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "r1 ERROR not_found") != null);
 }
 
-test "F023: REMOVERULE for non-existent rule returns not_found error code" {
+test "REMOVERULE for non-existent rule returns not_found error code" {
     const allocator = std.testing.allocator;
 
     var server = try TestServer.start(
@@ -5101,7 +5102,35 @@ test "F023: REMOVERULE for non-existent rule returns not_found error code" {
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "r1 ERROR not_found") != null);
 }
 
-test "F023: SET without timestamp returns invalid_args error code" {
+test "TCP malformed command reports invalid arguments and preserves the connection" {
+    const allocator = std.testing.allocator;
+
+    var server = try TestServer.start(
+        allocator,
+        "[log]\nlevel = \"info\"\n\n[controller]\nlisten = \"127.0.0.1:0\"\n\n[database]\npersistence = \"memory\"\n",
+    );
+    defer server.stop();
+
+    const stream = try server.connect_controller();
+    defer sock_close(stream.socket.handle);
+
+    const recv_timeout = std.posix.timeval{ .sec = 2, .usec = 0 };
+    std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&recv_timeout)) catch {};
+
+    try sock_write(stream.socket.handle, "\n");
+
+    var malformed_buf: [64]u8 = undefined;
+    const malformed_n = try std.posix.read(stream.socket.handle, &malformed_buf);
+    try std.testing.expectEqualStrings("ERROR invalid_args malformed command\n", malformed_buf[0..malformed_n]);
+
+    try sock_write(stream.socket.handle, "list-1 LISTRULES\n");
+
+    var valid_buf: [64]u8 = undefined;
+    const valid_n = try std.posix.read(stream.socket.handle, &valid_buf);
+    try std.testing.expectEqualStrings("list-1 OK\n", valid_buf[0..valid_n]);
+}
+
+test "SET without timestamp returns invalid_args error code" {
     const allocator = std.testing.allocator;
 
     var server = try TestServer.start(
@@ -5122,9 +5151,10 @@ test "F023: SET without timestamp returns invalid_args error code" {
     const n = try std.posix.read(stream.socket.handle, &buf);
 
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "r1 ERROR invalid_args") != null);
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "r1 ERROR "));
 }
 
-test "F023: GET without identifier returns invalid_args error code" {
+test "GET without identifier returns invalid_args error code" {
     const allocator = std.testing.allocator;
 
     var server = try TestServer.start(
@@ -5145,9 +5175,10 @@ test "F023: GET without identifier returns invalid_args error code" {
     const n = try std.posix.read(stream.socket.handle, &buf);
 
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "r1 ERROR invalid_args") != null);
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "r1 ERROR "));
 }
 
-test "F023: RULE SET without required args returns invalid_args error code" {
+test "RULE SET without required args returns invalid_args error code" {
     const allocator = std.testing.allocator;
 
     var server = try TestServer.start(
@@ -5168,9 +5199,10 @@ test "F023: RULE SET without required args returns invalid_args error code" {
     const n = try std.posix.read(stream.socket.handle, &buf);
 
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "ERROR invalid_args") != null);
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "r1 ERROR "));
 }
 
-test "F023: non-AUTH command before authentication returns auth_required" {
+test "non-AUTH command before authentication returns auth_required" {
     const allocator = std.testing.allocator;
 
     const auth = try AuthPaths.resolve(allocator);
@@ -5199,7 +5231,7 @@ test "F023: non-AUTH command before authentication returns auth_required" {
     try std.testing.expectEqualStrings("ERROR auth_required\n", buf[0..n]);
 }
 
-test "F023: AUTH with invalid token returns auth_failed" {
+test "AUTH with invalid token returns auth_failed" {
     const allocator = std.testing.allocator;
 
     const auth = try AuthPaths.resolve(allocator);
@@ -5226,9 +5258,12 @@ test "F023: AUTH with invalid token returns auth_failed" {
     const n = try std.posix.read(stream.socket.handle, &buf);
 
     try std.testing.expectEqualStrings("ERROR auth_failed\n", buf[0..n]);
+    // Issue #45 guarantees the ERROR prefix; clients requiring byte equality
+    // with the former bare line are outside that documented guarantee.
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "ERROR "));
 }
 
-test "F023: command outside namespace scope returns auth_denied" {
+test "command outside namespace scope returns auth_denied" {
     const allocator = std.testing.allocator;
 
     const auth = try AuthPaths.resolve(allocator);
@@ -5261,9 +5296,47 @@ test "F023: command outside namespace scope returns auth_denied" {
     const n = try std.posix.read(stream.socket.handle, &buf);
 
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "ERROR auth_denied") != null);
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "r1 ERROR "));
 }
 
-test "F023: existing SET-GET-REMOVE flow still works" {
+test "persistence failure returns a sanitized internal error" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var persistence_tmp = std.testing.tmpDir(.{});
+    defer persistence_tmp.cleanup();
+
+    const logfile = try persistence_tmp.dir.createFile(io, "internal-failure.db", .{});
+    logfile.close(io);
+    const logfile_path = try persistence_tmp.dir.realPathFileAlloc(io, "internal-failure.db", allocator);
+    defer allocator.free(logfile_path);
+    const config_content = try allocator.print(
+        "[log]\nlevel = \"info\"\n\n[controller]\nlisten = \"127.0.0.1:0\"\n\n[database]\nlogfile_path = \"{s}\"\n",
+        .{logfile_path},
+    );
+    defer allocator.free(config_content);
+
+    var server = try TestServer.start(allocator, config_content);
+    defer server.stop();
+    const stream = try server.connect_controller();
+    defer sock_close(stream.socket.handle);
+
+    try persistence_tmp.dir.deleteFile(io, "internal-failure.db");
+    try persistence_tmp.dir.createDir(io, "internal-failure.db", .default_dir);
+
+    const recv_timeout = std.posix.timeval{ .sec = 2, .usec = 0 };
+    std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&recv_timeout)) catch {};
+    try sock_write(stream.socket.handle, "r1 SET internal.failure 1595586600000000000\n");
+
+    var buf: [128]u8 = undefined;
+    const n = try std.posix.read(stream.socket.handle, &buf);
+    const response = buf[0..n];
+    try std.testing.expectEqualStrings("r1 ERROR internal\n", response);
+    try std.testing.expect(std.mem.indexOf(u8, response, logfile_path) == null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "error.") == null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "0x") == null);
+}
+
+test "existing SET-GET-REMOVE flow still works" {
     const allocator = std.testing.allocator;
 
     var server = try TestServer.start(

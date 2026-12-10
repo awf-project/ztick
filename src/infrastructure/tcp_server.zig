@@ -12,6 +12,62 @@ const TokenStore = application.token_store.TokenStore;
 const query = domain.query;
 const instruction = domain.instruction;
 
+const InvalidArgs = union(enum) {
+    invalid_timestamp,
+    unknown_runner_type,
+    invalid_runner_arguments,
+    missing_required_argument: []const u8,
+};
+
+fn classify_invalid_args(result: parser.ParseResult) ?InvalidArgs {
+    if (result.args.len == 0) return null;
+
+    const command = result.args[0];
+    if (std.mem.eql(u8, command, "GET") or
+        std.mem.eql(u8, command, "REMOVE") or
+        std.mem.eql(u8, command, "REMOVERULE"))
+    {
+        if (result.args.len < 2) return .{ .missing_required_argument = "identifier" };
+        return null;
+    }
+
+    if (std.mem.eql(u8, command, "SET")) {
+        if (result.args.len < 2) return .{ .missing_required_argument = "identifier" };
+        if (result.args.len < 3) return .{ .missing_required_argument = "timestamp" };
+        if (parse_timestamp(result.args[2..]) == null) return .invalid_timestamp;
+        return null;
+    }
+
+    if (std.mem.eql(u8, command, "RULE") and
+        result.args.len >= 2 and
+        std.mem.eql(u8, result.args[1], "SET"))
+    {
+        if (result.args.len < 3) return .{ .missing_required_argument = "identifier" };
+        if (result.args.len < 4) return .{ .missing_required_argument = "pattern" };
+        if (result.args.len < 5) return .{ .missing_required_argument = "runner type" };
+
+        const runners = [_]struct { name: []const u8, required: []const []const u8 }{
+            .{ .name = "shell", .required = &.{"command"} },
+            .{ .name = "amqp", .required = &.{ "dsn", "exchange", "routing key" } },
+            .{ .name = "direct", .required = &.{"executable"} },
+            .{ .name = "awf", .required = &.{"workflow"} },
+            .{ .name = "http", .required = &.{ "method", "url" } },
+            .{ .name = "redis", .required = &.{ "url", "command", "key" } },
+        };
+        const provided = result.args.len - 5;
+        for (runners) |runner| {
+            if (!std.mem.eql(u8, result.args[4], runner.name)) continue;
+            if (provided < runner.required.len)
+                return .{ .missing_required_argument = runner.required[provided] };
+            // The instruction builder rejected the runner despite receiving its required arguments.
+            return .invalid_runner_arguments;
+        }
+        return .unknown_runner_type;
+    }
+
+    return null;
+}
+
 pub const Connection = union(enum) {
     plain: struct { stream: std.Io.net.Stream },
     tls: struct { stream: TlsStream },
@@ -88,7 +144,11 @@ pub const ResponseRouter = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.channels.get(response.request.client)) |ch| {
-            ch.try_send(response) catch {};
+            ch.try_send(response) catch {
+                response.deinit(self.allocator);
+            };
+        } else {
+            response.deinit(self.allocator);
         }
     }
 };
@@ -303,7 +363,7 @@ fn handle_connection(
                 error.Incomplete => break,
                 error.Invalid => {
                     // Send error response before skipping the invalid line
-                    _ = conn.write("ERROR invalid_command\n") catch {};
+                    _ = conn.write("ERROR invalid_args malformed command\n") catch {};
                     // Skip the invalid line (find next newline)
                     if (std.mem.indexOfScalar(u8, data, '\n')) |nl| {
                         consumed += nl + 1;
@@ -381,6 +441,9 @@ fn handle_connection(
                     };
 
                     if (response_channel.receive()) |resp| {
+                        // The scheduler owns the instruction strings.
+                        defer allocator.free(resp.request.identifier);
+                        defer resp.deinit(allocator);
                         if (identity) |id| {
                             if (resp.request.instruction == .query and !std.mem.eql(u8, id.namespace, "*")) {
                                 var filtered: std.ArrayListUnmanaged(u8) = .empty;
@@ -408,33 +471,22 @@ fn handle_connection(
                         } else {
                             write_response(allocator, conn, resp) catch {};
                         }
-                        // Free only the request_id (result.command) — not stored by scheduler.
-                        // Instruction strings (job id, pattern, runner args) are now owned
-                        // by the scheduler's storage and must not be freed here.
-                        allocator.free(resp.request.identifier);
-                        if (resp.body) |body| allocator.free(body);
-                        if (resp.error_message) |m| allocator.free(m);
                     } else {
                         return; // channel closed
                     }
                 }
             } else {
-                const invalid_args_reason: ?[]const u8 = blk: {
-                    if (result.args.len >= 1) {
-                        if (std.mem.eql(u8, result.args[0], "GET") and result.args.len < 2)
-                            break :blk "missing required argument: identifier";
-                        if (std.mem.eql(u8, result.args[0], "SET") and result.args.len < 3)
-                            break :blk "missing required argument: timestamp";
-                        if (std.mem.eql(u8, result.args[0], "REMOVE") and result.args.len < 2)
-                            break :blk "missing required argument: identifier";
-                        if (std.mem.eql(u8, result.args[0], "REMOVERULE") and result.args.len < 2)
-                            break :blk "missing required argument: identifier";
-                        if (std.mem.eql(u8, result.args[0], "RULE") and result.args.len >= 2 and std.mem.eql(u8, result.args[1], "SET"))
-                            break :blk "missing required argument: pattern";
-                    }
-                    break :blk null;
-                };
-                if (invalid_args_reason) |reason| {
+                if (classify_invalid_args(result)) |invalid_args| {
+                    const reason = switch (invalid_args) {
+                        .invalid_timestamp => "invalid argument: timestamp",
+                        .unknown_runner_type => "unknown runner type",
+                        .invalid_runner_arguments => "invalid runner arguments",
+                        .missing_required_argument => |argument| allocator.print("missing required argument: {s}", .{argument}) catch {
+                            result.deinit(allocator);
+                            return;
+                        },
+                    };
+                    defer if (invalid_args == .missing_required_argument) allocator.free(reason);
                     const msg = allocator.print("{s} ERROR invalid_args {s}\n", .{ result.command, reason }) catch {
                         result.deinit(allocator);
                         return;
@@ -1298,7 +1350,12 @@ test "response router silently ignores response for unregistered client" {
         .identifier = "req1",
         .instruction = .{ .get = .{ .identifier = "job.1" } },
     };
-    const resp = query.Response{ .request = req, .success = true };
+    const resp = query.Response{
+        .request = req,
+        .success = true,
+        .body = try std.testing.allocator.dupe(u8, "body"),
+        .error_message = try std.testing.allocator.dupe(u8, "error"),
+    };
     router.route(resp);
 }
 
@@ -1318,7 +1375,12 @@ test "response router drops response on full channel without crash" {
         .instruction = .{ .get = .{ .identifier = "j1" } },
     };
     const first = query.Response{ .request = req, .success = true };
-    const second = query.Response{ .request = req, .success = false };
+    const second = query.Response{
+        .request = req,
+        .success = false,
+        .body = try std.testing.allocator.dupe(u8, "body"),
+        .error_message = try std.testing.allocator.dupe(u8, "error"),
+    };
 
     router.route(first);
     router.route(second); // channel full — silently dropped, must not crash
@@ -1769,6 +1831,51 @@ test "handle_connection forwards STAT instruction to request channel" {
     try std.testing.expectEqualStrings("stat", ctx.received_tag);
 }
 
+test "tcp terminal owner releases delivered response payloads after write failure" {
+    const pair = try make_socket_pair();
+
+    var req_ch = try Channel(query.Request).init(std.testing.allocator, std.testing.io, 4);
+    defer req_ch.deinit();
+
+    var router = ResponseRouter.init(std.testing.allocator, std.testing.io);
+    defer router.deinit();
+
+    try pair.writeAll("r4 LISTRULES\n");
+    pair.close();
+
+    const Context = struct {
+        fn respond(rch: *Channel(query.Request), rtr: *ResponseRouter) void {
+            if (rch.receive()) |req| {
+                const body = std.testing.allocator.dupe(u8, "rule.one jobs.* direct") catch return;
+                const message = std.testing.allocator.dupe(u8, "owned diagnostic") catch {
+                    std.testing.allocator.free(body);
+                    return;
+                };
+                rtr.route(.{
+                    .request = req,
+                    .success = true,
+                    .body = body,
+                    .error_message = message,
+                });
+            }
+        }
+    };
+
+    const thread = try std.Thread.spawn(.{}, Context.respond, .{ &req_ch, &router });
+
+    handle_connection(
+        std.testing.allocator,
+        std.testing.io,
+        Connection{ .plain = .{ .stream = make_stream(pair.read_fd) } },
+        45,
+        &req_ch,
+        &router,
+        null,
+    );
+
+    thread.join();
+}
+
 test "connection_worker with null instruments decrements active_connections on exit" {
     const pair = try make_socket_pair();
 
@@ -2131,6 +2238,109 @@ const EchoScheduler = struct {
         }
     }
 };
+
+test "handle_connection reports malformed command and processes a valid follow-up" {
+    const pair = try make_socket_pair();
+
+    var req_ch = try Channel(query.Request).init(std.testing.allocator, std.testing.io, 4);
+    defer req_ch.deinit();
+    var router = ResponseRouter.init(std.testing.allocator, std.testing.io);
+    defer router.deinit();
+
+    const sched = EchoScheduler{ .req_ch = &req_ch, .router = &router };
+    const t_sched = try std.Thread.spawn(.{}, EchoScheduler.run, .{sched});
+    defer t_sched.join();
+    defer req_ch.close();
+
+    const t = try std.Thread.spawn(.{}, HCThread.run, .{HCThread{
+        .conn = Connection{ .plain = .{ .stream = make_stream(pair.read_fd) } },
+        .client_id = 204,
+        .req_ch = &req_ch,
+        .router = &router,
+        .store = null,
+    }});
+    defer t.join();
+    defer pair.close();
+
+    try pair.writeAll("\n");
+    var malformed_buf: [64]u8 = undefined;
+    const malformed_n = try poll_for_response(pair.write_fd, &malformed_buf, 500);
+    try std.testing.expectEqualStrings("ERROR invalid_args malformed command\n", malformed_buf[0..malformed_n]);
+
+    try pair.writeAll("r1 LISTRULES\n");
+    var valid_buf: [64]u8 = undefined;
+    const valid_n = try poll_for_response(pair.write_fd, &valid_buf, 500);
+    try std.testing.expectEqualStrings("r1 OK\n", valid_buf[0..valid_n]);
+}
+
+test "handle_connection distinguishes present invalid arguments" {
+    const cases = [_]struct { line: []const u8, expected: []const u8 }{
+        .{ .line = "time-1 SET backup.daily yesterday\n", .expected = "time-1 ERROR invalid_args invalid argument: timestamp\n" },
+        .{ .line = "rule-1 RULE SET backup backup.* unsupported command\n", .expected = "rule-1 ERROR invalid_args unknown runner type\n" },
+        .{ .line = "rule-2 RULE SET backup backup.* http PATCH https://example.com\n", .expected = "rule-2 ERROR invalid_args invalid runner arguments\n" },
+    };
+
+    for (cases) |case| {
+        const pair = try make_socket_pair();
+        var req_ch = try Channel(query.Request).init(std.testing.allocator, std.testing.io, 4);
+        defer req_ch.deinit();
+        var router = ResponseRouter.init(std.testing.allocator, std.testing.io);
+        defer router.deinit();
+
+        const t = try std.Thread.spawn(.{}, HCThread.run, .{HCThread{
+            .conn = Connection{ .plain = .{ .stream = make_stream(pair.read_fd) } },
+            .client_id = 205,
+            .req_ch = &req_ch,
+            .router = &router,
+            .store = null,
+        }});
+        defer t.join();
+        defer pair.close();
+
+        try pair.writeAll(case.line);
+        var buf: [128]u8 = undefined;
+        const n = try poll_for_response(pair.write_fd, &buf, 500);
+        try std.testing.expectEqualStrings(case.expected, buf[0..n]);
+    }
+}
+
+test "handle_connection correlates missing argument diagnostics" {
+    const cases = [_]struct { line: []const u8, expected: []const u8 }{
+        .{ .line = "get-1 GET\n", .expected = "get-1 ERROR invalid_args missing required argument: identifier\n" },
+        .{ .line = "set-1 SET backup.daily\n", .expected = "set-1 ERROR invalid_args missing required argument: timestamp\n" },
+        .{ .line = "remove-1 REMOVE\n", .expected = "remove-1 ERROR invalid_args missing required argument: identifier\n" },
+        .{ .line = "rule-1 RULE SET backup\n", .expected = "rule-1 ERROR invalid_args missing required argument: pattern\n" },
+        .{ .line = "shell-1 RULE SET backup backup.* shell\n", .expected = "shell-1 ERROR invalid_args missing required argument: command\n" },
+        .{ .line = "amqp-1 RULE SET backup backup.* amqp amqp://localhost events\n", .expected = "amqp-1 ERROR invalid_args missing required argument: routing key\n" },
+        .{ .line = "direct-1 RULE SET backup backup.* direct\n", .expected = "direct-1 ERROR invalid_args missing required argument: executable\n" },
+        .{ .line = "awf-1 RULE SET backup backup.* awf\n", .expected = "awf-1 ERROR invalid_args missing required argument: workflow\n" },
+        .{ .line = "http-1 RULE SET backup backup.* http GET\n", .expected = "http-1 ERROR invalid_args missing required argument: url\n" },
+        .{ .line = "redis-1 RULE SET backup backup.* redis redis://localhost SET\n", .expected = "redis-1 ERROR invalid_args missing required argument: key\n" },
+    };
+
+    for (cases) |case| {
+        const pair = try make_socket_pair();
+        var req_ch = try Channel(query.Request).init(std.testing.allocator, std.testing.io, 4);
+        defer req_ch.deinit();
+        var router = ResponseRouter.init(std.testing.allocator, std.testing.io);
+        defer router.deinit();
+
+        const t = try std.Thread.spawn(.{}, HCThread.run, .{HCThread{
+            .conn = Connection{ .plain = .{ .stream = make_stream(pair.read_fd) } },
+            .client_id = 206,
+            .req_ch = &req_ch,
+            .router = &router,
+            .store = null,
+        }});
+        defer t.join();
+        defer pair.close();
+
+        try pair.writeAll(case.line);
+        var buf: [128]u8 = undefined;
+        const n = try poll_for_response(pair.write_fd, &buf, 500);
+        try std.testing.expectEqualStrings(case.expected, buf[0..n]);
+    }
+}
 
 test "handle_connection AUTH with valid token responds OK" {
     const tokens = [_]domain.auth.Token{
