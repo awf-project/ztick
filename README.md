@@ -34,7 +34,7 @@ Supported platforms: Linux (x86_64, arm64), macOS (universal).
 ### Build from Source
 
 ```bash
-make build         # build the server binary (Debug)
+make build         # build the server and TCP client (Debug)
 make release       # optimized build with runtime safety checks
 make install       # install release binary to $INSTALL_DIR (default ~/.local/bin)
 make test          # unit tests with integration brokers
@@ -42,7 +42,7 @@ make test-all      # unit + functional tests
 make lint          # check formatting
 ```
 
-The built binary is located at `zig-out/bin/ztick`. Run `make help` to list every target.
+The binaries are located at `zig-out/bin/ztick` and `zig-out/bin/ztick-cli`. Use `zig build ztick-cli` to build only the client.
 
 ### Run
 
@@ -52,11 +52,18 @@ zig build run -- -c /path/to/config   # run with a TOML config file
 ztick dump ztick.log --follow         # tail a persistence logfile
 ```
 
-Schedule a job:
+Schedule a job and inspect the server with the TCP client:
 
 ```bash
-echo "SET deploy.daily $(date +%s%N -d 'tomorrow 03:00')" | nc 127.0.0.1 5678
+zig-out/bin/ztick-cli set deploy.daily "2027-01-02 03:00:00"
+zig-out/bin/ztick-cli --json list --prefix=deploy.
+zig-out/bin/ztick-cli rule list --prefix=deploy.
+zig-out/bin/ztick-cli status
 ```
+
+The client defaults to `127.0.0.1:5678` over plain TCP. Set `ZTICK_HOST`, `ZTICK_PORT`, and `ZTICK_TOKEN` to configure the connection. The global options `--host`, `--port`, and `--token` go before the command and override their environment variables. Put `--json` before the command for machine-readable output.
+
+`health` checks TCP connectivity and authenticates if a token is provided. The existing TCP rule listing uses space-delimited identifiers and patterns and sends runner arguments as display text. Use nonempty identifiers and patterns without whitespace when creating rules with the client. The JSON `arguments` field preserves the server text as a single string. If the client detects unreadable legacy rows, it outputs the readable results, reports the incomplete list on stderr, and exits with status 7.
 
 ### Local Development Stack
 
