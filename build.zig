@@ -76,6 +76,19 @@ pub fn build(b: *std.Build) void {
     if (openssl) |mod| exe.root_module.addImport("openssl", mod);
     b.installArtifact(exe);
 
+    const client = b.addExecutable(.{
+        .name = "ztick-cli",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli_main.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const install_client = b.addInstallArtifact(client, .{});
+    b.getInstallStep().dependOn(&install_client.step);
+    b.step("ztick-cli", "Build and install the TCP client").dependOn(&install_client.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
@@ -101,7 +114,7 @@ pub fn build(b: *std.Build) void {
         deps.install(layer_module);
         const layer_test = b.addTest(.{ .root_module = layer_module });
         layer_test.use_llvm = true;
-        if (std.mem.eql(u8, layer.name, "test-infrastructure")) {
+        if (std.mem.eql(u8, layer.name, "test-infrastructure") or std.mem.eql(u8, layer.name, "test-interfaces")) {
             if (openssl) |mod| layer_test.root_module.addImport("openssl", mod);
         }
         const run_layer_test = b.addRunArtifact(layer_test);
@@ -168,7 +181,7 @@ pub fn build(b: *std.Build) void {
         san_module.addEmbedPath(b.path("."));
         const san_test = b.addTest(.{ .root_module = san_module });
         san_test.use_llvm = true;
-        if (std.mem.eql(u8, layer.name, "test-infrastructure")) {
+        if (std.mem.eql(u8, layer.name, "test-infrastructure") or std.mem.eql(u8, layer.name, "test-interfaces")) {
             if (openssl) |mod| san_test.root_module.addImport("openssl", mod);
         }
         const run_san_test = b.addRunArtifact(san_test);

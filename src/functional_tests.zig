@@ -721,9 +721,7 @@ const TestServer = struct {
         var tmp_dir = std.testing.tmpDir(.{});
         errdefer tmp_dir.cleanup();
 
-        var config_file = try tmp_dir.dir.createFile(io, "ztick.toml", .{});
-        try config_file.writeStreamingAll(io, config_content);
-        config_file.close(io);
+        try tmp_dir.dir.writeFile(io, .{ .sub_path = "ztick.toml", .data = config_content });
 
         const config_path = try tmp_dir.dir.realPathFileAlloc(io, "ztick.toml", allocator);
         errdefer allocator.free(config_path);
@@ -742,14 +740,18 @@ const TestServer = struct {
 
     /// Connect to the listener reported by this child when configured with port zero.
     fn connect_controller(self: *TestServer) !std.Io.net.Stream {
+        const address = try self.controller_address();
+        return address.connect(std.testing.io, .{ .mode = .stream });
+    }
+
+    fn controller_address(self: *TestServer) !std.Io.net.IpAddress {
         const io = std.testing.io;
         var buffer: [2048]u8 = undefined;
         var stderr = self.child.stderr.?.readerStreaming(io, &buffer);
         const prefix = "[INFO] listening on ";
         while (try stderr.interface.takeDelimiter('\n')) |line| {
             if (std.mem.startsWith(u8, line, prefix)) {
-                const address = try std.Io.net.IpAddress.parseLiteral(line[prefix.len..]);
-                return std.Io.net.IpAddress.connect(&address, io, .{ .mode = .stream });
+                return std.Io.net.IpAddress.parseLiteral(line[prefix.len..]);
             }
             if (std.mem.startsWith(u8, line, "[ERROR]")) return error.ServerStartFailed;
         }
@@ -5471,4 +5473,211 @@ test "migrated dump binary parses framed logfile and emits all entries" {
     try std.testing.expectEqual(@as(u8, 0), result.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, result.stdout, "dump.job.one") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.stdout, "dump.job.two") != null);
+}
+
+const CliFixture = struct {
+    server: TestServer,
+    env: std.process.Environ.Map,
+
+    const valid_token = "sk_deploy_a1b2c3d4e5f6";
+    const bad_token = "invalid-test-secret";
+    const ok = "RESULT\nOK\n";
+    const healthy = "RESULT\nHEALTHY\n";
+    const jobs = "ID STATUS TIMESTAMP_NS\n";
+    const rules = "ID PATTERN RUNNER ARGUMENTS\n";
+
+    fn start(auth_file: ?[]const u8) !CliFixture {
+        const allocator = std.testing.allocator;
+        const auth = if (auth_file) |path| try allocator.print("auth_file = \"{s}\"\n", .{path}) else "";
+        defer allocator.free(auth);
+        const config = try allocator.print("[log]\nlevel = \"debug\"\n[controller]\nlisten = \"127.0.0.1:0\"\n{s}[database]\npersistence = \"memory\"\nframerate = 512\n", .{auth});
+        defer allocator.free(config);
+        var server = try TestServer.start(allocator, config);
+        errdefer server.stop();
+        const address = try server.controller_address();
+        var env = std.process.Environ.Map.init(allocator);
+        errdefer env.deinit();
+        var buf: [5]u8 = undefined;
+        try env.put("ZTICK_HOST", "127.0.0.1");
+        try env.put("ZTICK_PORT", try std.fmt.bufPrint(&buf, "{d}", .{address.getPort()}));
+        return .{ .server = server, .env = env };
+    }
+
+    fn stop(self: *CliFixture) void {
+        self.env.deinit();
+        self.server.stop();
+    }
+
+    fn spawn_ztick_cli(self: *CliFixture, args: []const []const u8, code: u8, diagnostic: []const u8) ![]const u8 {
+        const allocator = std.testing.allocator;
+        const argv = try allocator.alloc([]const u8, args.len + 1);
+        defer allocator.free(argv);
+        argv[0] = "zig-out/bin/ztick-cli";
+        @memcpy(argv[1..], args);
+        const io = std.testing.io;
+        const result = try std.process.run(allocator, io, .{
+            .argv = argv,
+            .environ_map = &self.env,
+            .timeout = .{ .deadline = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(10) }) },
+        });
+        defer allocator.free(result.stderr);
+        errdefer allocator.free(result.stdout);
+        for ([_][]const u8{ valid_token, bad_token, "AUTH " }) |secret| {
+            if (std.mem.indexOf(u8, result.stdout, secret) != null or std.mem.indexOf(u8, result.stderr, secret) != null)
+                return error.SecretInClientOutput;
+        }
+        try std.testing.expect(result.term == .exited);
+        try std.testing.expectEqualStrings(diagnostic, result.stderr);
+        try std.testing.expectEqual(code, result.term.exited);
+        return result.stdout;
+    }
+
+    fn expect(self: *CliFixture, args: []const []const u8, output: []const u8) !void {
+        const stdout = try self.spawn_ztick_cli(args, 0, "");
+        defer std.testing.allocator.free(stdout);
+        try std.testing.expectEqualStrings(output, stdout);
+    }
+
+    fn fails(self: *CliFixture, args: []const []const u8, code: u8, diagnostic: []const u8) !void {
+        const stdout = try self.spawn_ztick_cli(args, code, diagnostic);
+        defer std.testing.allocator.free(stdout);
+        try std.testing.expectEqualStrings("", stdout);
+    }
+
+    fn json(self: *CliFixture, comptime T: type, arena: std.mem.Allocator, args: []const []const u8) !T {
+        const stdout = try self.spawn_ztick_cli(args, 0, "");
+        defer std.testing.allocator.free(stdout);
+        return std.json.parseFromSliceLeaky(T, arena, stdout, .{ .allocate = .alloc_always });
+    }
+};
+
+test "ztick-cli set get list and delete complete a server round trip" {
+    var cli = try CliFixture.start(null);
+    defer cli.stop();
+    const row = CliFixture.jobs ++ "backup.daily planned 4102444800000000000\n";
+    try cli.expect(&.{ "set", "backup.daily", "4102444800000000000" }, CliFixture.ok);
+    try cli.expect(&.{ "get", "backup.daily" }, row);
+    try cli.expect(&.{ "set", "other", "4102444800000000000" }, CliFixture.ok);
+    try cli.expect(&.{ "list", "--prefix=backup." }, row);
+    try cli.expect(&.{ "set", "backup weekly", "4102444800000000000" }, CliFixture.ok);
+    try cli.expect(&.{ "list", "--prefix=backup " }, CliFixture.jobs ++ "backup weekly planned 4102444800000000000\n");
+    try cli.expect(&.{ "delete", "backup.daily" }, CliFixture.ok);
+    try cli.expect(&.{ "list", "--prefix=backup." }, CliFixture.jobs);
+    try cli.fails(&.{ "get", "backup.daily" }, 6, "server not_found: job \"backup.daily\" does not exist\n");
+}
+
+test "ztick-cli manages rules and filters the displayed rule list" {
+    var cli = try CliFixture.start(null);
+    defer cli.stop();
+    try cli.expect(&.{ "rule", "set", "other", "x.", "shell", "true" }, CliFixture.ok);
+    const cases = [_]struct { args: []const []const u8, row: []const u8 }{
+        .{ .args = &.{ "rule", "set", "app.r", "app.", "shell", "echo hello world" }, .row = "shell echo hello world" },
+        .{ .args = &.{ "rule", "set", "app.r", "app.", "direct", "/bin/echo", "hello world", "end" }, .row = "direct /bin/echo hello world end" },
+        .{ .args = &.{ "rule", "set", "app.r", "app.", "amqp", "amqp://localhost", "my exchange", "key" }, .row = "amqp amqp://localhost my exchange key" },
+        .{ .args = &.{ "rule", "set", "app.r", "app.", "redis", "redis://localhost", "PUBLISH", "jobs" }, .row = "redis redis://localhost PUBLISH jobs" },
+        .{ .args = &.{ "rule", "set", "app.r", "app.", "awf", "deploy", "--input", "name=hello world", "--input", "force=true" }, .row = "awf deploy --input name=hello world --input force=true" },
+        .{ .args = &.{ "rule", "set", "app.r", "app.", "http", "POST", "https://example.test/hook" }, .row = "http POST https://example.test/hook" },
+    };
+    inline for (cases) |case| {
+        try cli.expect(case.args, CliFixture.ok);
+        try cli.expect(&.{ "rule", "list", "--prefix=app." }, CliFixture.rules ++ "app.r app. " ++ case.row ++ "\n");
+        try cli.expect(&.{ "rule", "delete", "app.r" }, CliFixture.ok);
+        try cli.expect(&.{ "rule", "list", "--prefix=app." }, CliFixture.rules);
+    }
+    const invalid_rule = "input: rule identifier and pattern must be nonempty and contain no whitespace\n";
+    try cli.fails(&.{ "rule", "set", "app.legacy rule", "app.", "shell", "true" }, 2, invalid_rule);
+    try cli.fails(&.{ "rule", "set", "app.invalid", "app. jobs", "shell", "true" }, 2, invalid_rule);
+
+    // Seed an existing rule through the TCP adapter, bypassing CLI validation.
+    const allocator = std.testing.allocator;
+    const port = try std.fmt.parseInt(u16, cli.env.get("ZTICK_PORT").?, 10);
+    var client = try @import("infrastructure.zig").tcp_client.TcpClient.connect(allocator, std.testing.io, "127.0.0.1", port);
+    defer client.deinit();
+    try client.authenticate(null);
+    var response = try client.execute("legacy", .{ .rule_set = .{
+        .identifier = "app.legacy rule",
+        .pattern = "app.",
+        .runner = .{ .shell = .{ .command = "true" } },
+    } });
+    defer response.deinit(allocator);
+    try std.testing.expect(response == .success);
+
+    const warning = "decode: incomplete rule list (unreadable rows: 1)\n";
+    const listing = try cli.spawn_ztick_cli(&.{ "rule", "list" }, 7, warning);
+    defer allocator.free(listing);
+    try std.testing.expectEqualStrings(CliFixture.rules ++ "other x. shell true\n", listing);
+    const json = try cli.spawn_ztick_cli(&.{ "--json", "rule", "list" }, 7, warning);
+    defer allocator.free(json);
+    try std.testing.expectEqualStrings("[{\"id\":\"other\",\"pattern\":\"x.\",\"runner\":\"shell\",\"arguments\":\"true\"}]\n", json);
+}
+
+test "ztick-cli reports health status and empty listings" {
+    var cli = try CliFixture.start(null);
+    defer cli.stop();
+    try cli.expect(&.{"health"}, CliFixture.healthy);
+    try cli.expect(&.{"list"}, CliFixture.jobs);
+    // The completed list provides a positive control for instruction logging.
+    var log_buf: [4096]u8 = undefined;
+    const log = drain_stderr(cli.server.child.stderr.?, &log_buf);
+    try std.testing.expectEqual(1, std.mem.count(u8, log, "instruction received: "));
+    try std.testing.expect(std.mem.indexOf(u8, log, "instruction received: query") != null);
+    try cli.expect(&.{ "rule", "list" }, CliFixture.rules);
+    const status = try cli.spawn_ztick_cli(&.{"status"}, 0, "");
+    defer std.testing.allocator.free(status);
+    const prefix = "METRIC VALUE\nuptime_ns ";
+    try std.testing.expect(std.mem.startsWith(u8, status, prefix));
+    const end = std.mem.indexOfScalarPos(u8, status, prefix.len, '\n') orelse return error.MissingUptime;
+    try std.testing.expect(try std.fmt.parseInt(i128, status[prefix.len..end], 10) > 0);
+    try std.testing.expectEqualStrings("\nconnections 1\njobs_total 0\njobs_planned 0\njobs_triggered 0\njobs_executed 0\njobs_failed 0\nrules_total 0\nexecutions_pending 0\nexecutions_inflight 0\npersistence memory\ncompression idle\nauth_enabled 0\ntls_enabled 0\nframerate 512\n", status[end..]);
+}
+
+test "ztick-cli authenticates and command flags override environment connection options" {
+    const auth = try AuthPaths.resolve(std.testing.allocator);
+    defer auth.deinit(std.testing.allocator);
+    var cli = try CliFixture.start(auth.valid);
+    defer cli.stop();
+    try cli.env.put("ZTICK_TOKEN", CliFixture.valid_token);
+    try cli.expect(&.{"health"}, CliFixture.healthy);
+    try cli.expect(&.{ "set", "deploy.job", "4102444800000000000" }, CliFixture.ok);
+    _ = cli.env.swapRemove("ZTICK_TOKEN");
+    try cli.fails(&.{ "get", "deploy.job" }, 4, "authentication: check the access token\n");
+    try cli.env.put("ZTICK_TOKEN", CliFixture.bad_token);
+    try cli.fails(&.{"health"}, 4, "authentication: check the access token\n");
+    const port = try std.testing.allocator.dupe(u8, cli.env.get("ZTICK_PORT").?);
+    defer std.testing.allocator.free(port);
+    try cli.env.put("ZTICK_HOST", "invalid host");
+    try cli.env.put("ZTICK_PORT", "invalid");
+    try cli.expect(&.{ "--host", "127.0.0.1", "--port", port, "--token", CliFixture.valid_token, "get", "deploy.job" }, CliFixture.jobs ++ "deploy.job planned 4102444800000000000\n");
+}
+
+test "ztick-cli emits JSON and exits nonzero for server errors" {
+    var cli = try CliFixture.start(null);
+    defer cli.stop();
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const Result = struct { result: []const u8 };
+    const JobRow = struct { id: []const u8, status: []const u8, timestamp_ns: i64 };
+    const RuleRow = struct { id: []const u8, pattern: []const u8, runner: []const u8, arguments: []const u8 };
+    const health = try cli.json(Result, arena, &.{ "--json", "health" });
+    try std.testing.expectEqualStrings("healthy", health.result);
+    try std.testing.expectEqual(0, (try cli.json([]JobRow, arena, &.{ "--json", "list" })).len);
+    try std.testing.expectEqual(0, (try cli.json([]RuleRow, arena, &.{ "--json", "rule", "list" })).len);
+    const mutation = try cli.json(Result, arena, &.{ "--json", "set", "daily", "4102444800000000000" });
+    try std.testing.expectEqualStrings("ok", mutation.result);
+    const job = try cli.json(JobRow, arena, &.{ "--json", "get", "daily" });
+    try std.testing.expectEqualDeep(JobRow{ .id = "daily", .status = "planned", .timestamp_ns = 4102444800000000000 }, job);
+    const jobs = try cli.json([]JobRow, arena, &.{ "--json", "list" });
+    try std.testing.expectEqual(1, jobs.len);
+    try std.testing.expectEqualDeep(job, jobs[0]);
+    try cli.expect(&.{ "rule", "set", "r", "day.", "direct", "/bin/echo", "two words", "last" }, CliFixture.ok);
+    const rules = try cli.json([]RuleRow, arena, &.{ "--json", "rule", "list" });
+    try std.testing.expectEqual(1, rules.len);
+    try std.testing.expectEqualDeep(RuleRow{ .id = "r", .pattern = "day.", .runner = "direct", .arguments = "/bin/echo two words last" }, rules[0]);
+    const stats = try cli.json(@import("domain.zig").server_stats.ServerStats, arena, &.{ "--json", "status" });
+    try std.testing.expectEqual(1, stats.jobs_planned);
+    try std.testing.expectEqual(1, stats.rules_total);
+    try cli.fails(&.{ "--json", "get", "missing" }, 6, "server not_found: job \"missing\" does not exist\n");
+    try cli.fails(&.{ "--json", "get" }, 2, "input: MissingOperand\n");
+    try cli.fails(&.{ "--host", "invalid host", "health" }, 3, "connection: could not connect to server\n");
 }
